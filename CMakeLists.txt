@@ -35,7 +35,7 @@ pkg_check_modules(LIBVTERM IMPORTED_TARGET vterm)
 FetchContent_Declare(
   simdjson
   GIT_REPOSITORY https://github.com/simdjson/simdjson
-  GIT_TAG v4.6.5
+  GIT_TAG v5.3.0
   GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(simdjson)
@@ -53,7 +53,7 @@ FetchContent_MakeAvailable(ftxui)
 FetchContent_Declare(
   cli11
   GIT_REPOSITORY https://github.com/CLIUtils/CLI11
-  GIT_TAG v2.6.2
+  GIT_TAG v2.7.2
 )
 FetchContent_MakeAvailable(cli11)
 

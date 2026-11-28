@@ -282,7 +282,6 @@ std::string JsonValue::dump_pretty() const {
   options.indent_spaces = 2;
   options.enable_table_format = false;
   options.enable_compact_multiline = false;
-  options.max_inline_length = 0;
   options.max_inline_complexity = 0;
   return simdjson::fractured_json_string(dump(), options);
 }

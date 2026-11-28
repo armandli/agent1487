@@ -1,219 +1,278 @@
 ---
 name: simdjson-guide-cpp
-description: Expert reference guide for the simdjson C++ library (repo https://github.com/simdjson/simdjson) covering BOTH reading/parsing JSON and writing/serializing JSON. Auto-activates whenever simdjson is used in C++ — building an ondemand::parser, iterating a document, extracting fields, streaming NDJSON with iterate_many, serializing structs with simdjson::builder::string_builder or simdjson::to_json, custom tag_invoke (de)serialization, or wiring simdjson into a CMake build. Use when reading or emitting JSON with simdjson, choosing between the On-Demand and DOM APIs, fixing padding or dangling string_view issues, or optimizing a hot JSON path. Do NOT use for other C++ JSON libraries (nlohmann/json, RapidJSON, Boost.JSON, jsoncpp, glaze) or for JSON handling in non-C++ languages.
+description: Expert reference guide for the simdjson C++ library (SIMD-accelerated JSON parsing and serialization). Auto-activates when writing C++ code that encodes or decodes JSON strings, JSON files, or NDJSON/JSON-lines streams; when simdjson, simdjson::ondemand, padded_string, or string_builder appear in code; or when the user asks how to parse JSON fast in C++, On-Demand vs DOM, simdjson padding, lifetime and single-pass iteration rules, error codes, or serializing C++ structs to JSON. Covers correct usage patterns, the constraints that cause most simdjson bugs, CMake setup, and JSON features simdjson does not support (mutation, JSON5 comments, schema validation, bignums, canonical output) that need custom code. Do NOT use for JSON in other languages, or to explain existing nlohmann/json, RapidJSON, or Boost.JSON code with no simdjson angle.
 ---
 
-# simdjson C++ Guide (Read + Write)
+# simdjson C++ Guide
 
-simdjson parses JSON using SIMD instructions. Since v4.x it also **writes** JSON via `simdjson::builder`. Both halves ship in the same header.
+simdjson is a SIMD-accelerated JSON library (C++11 minimum; best features need C++17/20). It parses
+at gigabytes per second by **not** building a tree: the default On-Demand front-end is a *forward
+iterator over the raw JSON text*.
 
-Upstream: https://github.com/simdjson/simdjson · Include: `#include "simdjson.h"` (pulls in `dom.h`, `ondemand.h`, `builder.h`, `convert.h`) · Namespaces: `simdjson`, `simdjson::ondemand`, `simdjson::builder`.
+Current release: **5.3.0** (2026-11-22). The references were written against 5.0.2 and spot-checked
+on 5.3.0. Always pin a release tag, never `main`.
 
-**Latest release at time of writing: v4.6.5 (2026-07-29).** Always pin a release tag, never `master`.
+## Three Components
 
-> This repo's existing code uses nlohmann/json. Reach for simdjson on new, performance-sensitive JSON paths — do not rewrite working nlohmann code.
+| Component | Namespace / header | Purpose |
+|-----------|-------------------|---------|
+| **On-Demand** (default) | `simdjson::ondemand` | Fast forward-only parsing. Use this for decoding. |
+| **DOM** | `simdjson::dom` | Fully materialized tree. Use when you need random/repeated access. |
+| **Builder** | `simdjson::builder` | JSON *generation* (`string_builder`, `to_json`). |
 
-## Reading JSON — do this
+Only `#include "simdjson.h"`. No other header is supported.
 
-1. Make simdjson available to the build (see **CMake Setup**).
-2. Create **one** `ondemand::parser` and reuse it across documents; it owns growable buffers.
-3. Get the input as **padded** data — `padded_string`, `padded_string::load(file)`, a `"..."_padded` literal, or `simdjson::padded_input` (C++17). simdjson reads up to `SIMDJSON_PADDING` bytes past the logical end.
-4. `parser.iterate(json)` → `ondemand::document`.
-5. Access fields **in the order they appear in the JSON**; On-Demand is a forward-only cursor.
-6. Handle errors — exceptions (`simdjson_error`) or error codes (`.get(out)`). Pick one style per file.
-7. Copy any `std::string_view` you need past the buffer's lifetime.
+## Before You Start: Is simdjson the Right Choice?
 
-```cpp
-#include <iostream>
-#include <string_view>
-#include "simdjson.h"
-using namespace simdjson;
+simdjson is a **parsing** library first. Check the task against this:
 
-int main() {
-  ondemand::parser parser;
-  padded_string json = R"({"name":"ada","age":36,"langs":["c++","ada"]})"_padded;
-  ondemand::document doc = parser.iterate(json);
-
-  std::string_view name = doc["name"].get_string();  // view into the buffer
-  int64_t age           = doc["age"].get_int64();
-  std::cout << name << " is " << age << "\n";
-
-  for (auto lang : doc["langs"].get_array()) {
-    std::cout << "  " << std::string_view(lang.get_string()) << "\n";
-  }
-}
-```
-
-Read from a file: `padded_string json = padded_string::load("data.json");`
-
-## Writing JSON — do this
-
-simdjson **can** serialize. Use `simdjson::builder::string_builder` (low level) or `simdjson::to_json(value)` (one-shot).
-
-1. `simdjson::to_json(x)` for anything the library already knows: scalars, `std::string`, `std::vector<T>`, `std::map<std::string,T>`, nested combinations, and any type with a `tag_invoke` serializer.
-2. For a custom struct, define a `tag_invoke(serialize_tag, builder, const T&)` overload **in namespace `simdjson`** (C++20). With C++26 + `SIMDJSON_STATIC_REFLECTION`, no boilerplate is needed at all.
-3. Reuse a `string_builder` across many objects (`sb.clear()` between them) — it keeps its capacity.
-4. Retrieve with `sb.view()` (returns `simdjson_result<std::string_view>`, error-code friendly) rather than the throwing conversion operators.
-5. Call `sb.validate_unicode()` if any input string may not be valid UTF-8.
-
-```cpp
-#include "simdjson.h"
-
-struct Car {
-  std::string make, model;
-  int64_t year;
-  std::vector<double> tire_pressure;
-};
-
-namespace simdjson {
-template <typename builder_type>
-void tag_invoke(serialize_tag, builder_type &b, const Car &car) {
-  b.start_object();
-  b.append_key_value("make", car.make);           b.append_comma();
-  b.append_key_value("model", car.model);         b.append_comma();
-  b.append_key_value("year", car.year);           b.append_comma();
-  b.append_key_value("tire_pressure", car.tire_pressure);
-  b.end_object();
-}
-} // namespace simdjson
-
-int main() {
-  Car c{"Toyota", "Corolla", 2017, {30.0, 30.2, 30.5}};
-  std::string json = simdjson::to_json(c);   // {"make":"Toyota",...}
-  std::cout << json << "\n";
-}
-```
-
-Pretty output: `simdjson::fractured_json_string(simdjson::to_json(x).value(), opts)` with `simdjson::fractured_json_options` (for a DOM element: `simdjson::fractured_json(element, opts)`).
-Re-emitting *parsed* JSON is different — see **Round-tripping**.
+- **Decoding large/hot-path JSON** → simdjson On-Demand, ideal fit.
+- **Project already uses nlohmann/json, RapidJSON or Boost.JSON** → do NOT silently migrate. simdjson
+  has no DOM mutation and a stricter lifetime model, so a port is a real refactor. Mention the
+  tradeoff and let the user decide.
+- **Building/mutating small JSON payloads** → simdjson's builder works, but a mutable-DOM library is
+  more ergonomic. simdjson wins only when serialization is measurably hot.
+- **Need JSON5, comments, schema validation, or editing a document in place** → simdjson cannot do
+  it. See [references/limitations.md](references/limitations.md).
 
 ## CMake Setup
 
-**FetchContent** (matches this repo's dependency pattern in the top-level `CMakeLists.txt`):
-
 ```cmake
 include(FetchContent)
-FetchContent_Declare(
-  simdjson
-  GIT_REPOSITORY https://github.com/simdjson/simdjson
-  GIT_TAG v4.6.5          # pin a release tag
+FetchContent_Declare(simdjson
+  GIT_REPOSITORY https://github.com/simdjson/simdjson.git
+  GIT_TAG v5.3.0
   GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(simdjson)
-```
 
-Then in the target's `CMakeLists.txt`:
-
-```cmake
+add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE simdjson::simdjson)
 ```
 
-simdjson is **not header-only** — the `simdjson::simdjson` target (or a compiled `simdjson.cpp`) must be linked in.
+simdjson is **not** header-only: link the target (or compile `simdjson.cpp`), otherwise you get
+`undefined reference to simdjson::...`. Requires CMake 3.14+. Alternative: `find_package(simdjson CONFIG REQUIRED)` for vcpkg/Conan/system
+installs, or copy `singleheader/simdjson.h` + `simdjson.cpp` into the project.
 
-Alternatives and the full option table (`SIMDJSON_BUILD_STATIC_LIB`, `SIMDJSON_DEVELOPMENT_CHECKS`, `SIMDJSON_STATIC_REFLECTION`, AVX-512 control, vcpkg/Conan, amalgamation) are in [references/cmake.md](references/cmake.md).
+Do **not** pass `-march=native` or `/arch:AVX2` unless the binary targets one known machine — simdjson
+dispatches on CPU features at runtime.
 
-## Error Handling — two styles, pick one
+## Build Flags That Matter
 
-**Exceptions** (concise; any failed access throws `simdjson::simdjson_error`):
+| Build | Flags | Why |
+|-------|-------|-----|
+| Debug | `SIMDJSON_DEVELOPMENT_CHECKS=1` (automatic in debug) | Catches `OUT_OF_ORDER_ITERATION` and lifetime misuse. **Always run new simdjson code in debug first.** |
+| Release | `NDEBUG` defined | Without it, expensive internal checks stay on. CMake Release sets this. |
+
+Never link debug-built simdjson against release code or vice versa. More generally, every
+translation unit that includes `simdjson.h` must use the same flags (`-O`, `-std`, `NDEBUG`):
+the On-Demand types are inlined into each TU, and mismatched copies are an ODR violation that shows
+up as wrong field values rather than a crash. Full option table and troubleshooting:
+[references/cmake.md](references/cmake.md).
+
+## The Five Cardinal Rules
+
+Most simdjson bugs are lifetime or single-pass violations, not syntax errors. These rules are the
+core of the library's contract:
+
+1. **Keep three things alive together.** The `parser`, the input buffer, and the `document` must all
+   outlive every value read from them. A `string_view` from simdjson points into the input buffer or
+   into the parser's internal string buffer — never into the value you assigned it to.
+
+2. **One document per parser at a time; one `document` instance per document.** `document` is
+   non-copyable. Pass it by reference. Need two documents at once? Use two parsers.
+
+3. **Consume each value exactly once.** Casting a value to `double`, calling `get_string()`, or
+   reading a key *advances the iterator*. Reading it twice is a bug, not a cache hit.
+
+4. **Finish the current object/array before touching a sibling.** `content["bids"].get_array()`
+   becomes invalid the moment you call `content["asks"]`. Grab a value and convert it immediately.
+
+5. **Validation is lazy.** `iterate()` only indexes the document and checks UTF-8. Malformed JSON
+   deeper in the document surfaces as an error *when you reach it*. Every access can fail.
+
+Reuse one `parser` across all documents — it retains its buffers, so steady-state parsing does zero
+allocation.
+
+## Decoding: Canonical Pattern
 
 ```cpp
-try {
-  ondemand::document doc = parser.iterate(json);
-  int64_t age = doc["age"].get_int64();
-} catch (const simdjson_error &e) {
-  std::cerr << "parse error: " << e.what() << "\n";  // e.error() is the error_code
+#include "simdjson.h"
+using namespace simdjson;
+
+ondemand::parser parser;                            // reuse across documents
+padded_string json = padded_string::load("cars.json");
+ondemand::document doc = parser.iterate(json);      // parser + json + doc stay in scope
+
+for (ondemand::object car : doc["cars"]) {
+  std::string_view make = car["make"];              // convert immediately
+  int64_t year = car["year"];
+  double total = 0;
+  for (double pressure : car["tire_pressure"]) { total += pressure; }
+  // `make` is only valid until the next document is parsed — copy it to retain:
+  std::string owned_make(make);
 }
 ```
 
-**Error codes** (no exceptions). `simdjson_result<T>` supports `.get(out)` returning `error_code`, or structured bindings:
+Input must be padded by `SIMDJSON_PADDING` bytes. Pick the right input type:
+
+| Source | Use |
+|--------|-----|
+| File | `padded_string::load("f.json")` |
+| Literal in source | `R"({"a":1})"_padded` |
+| Existing `std::string_view` / `std::string` (C++17+) | `simdjson::padded_input(sv)` — usually no copy |
+| Non-const `std::string` | pass directly, or `simdjson::pad(s)` to silence sanitizers |
+| Your own buffer with slack | `parser.iterate(ptr, len, capacity)` |
+| Large file, zero-copy | `simdjson::padded_memory_map` (POSIX always; Windows opt-in) |
+
+## Decoding: Error Handling Without Exceptions
+
+Every fallible API returns `simdjson_result<T>`. `.get(out)` writes the value and returns an
+`error_code` (`SUCCESS` is falsy):
 
 ```cpp
+ondemand::parser parser;
+padded_string json;
+if (auto e = padded_string::load("cars.json").get(json)) {
+  std::cerr << error_message(e); return 1;
+}
 ondemand::document doc;
-if (auto err = parser.iterate(json).get(doc)) {
-  std::cerr << error_message(err) << "\n"; return 1;
+if (auto e = parser.iterate(json).get(doc)) {
+  std::cerr << error_message(e); return 1;
 }
-int64_t age;
-if (auto e = doc["age"].get(age)) {
-  if (e == NO_SUCH_FIELD) { /* optional key absent */ }
-  else                    { /* wrong type or malformed */ }
+int64_t year;
+if (auto e = doc["cars"].at(0)["year"].get(year)) {
+  std::cerr << error_message(e); return 1;
 }
 ```
 
-Key codes: `SUCCESS`, `NO_SUCH_FIELD`, `INCORRECT_TYPE`, `NUMBER_ERROR`, `CAPACITY`, `MEMALLOC`, `EMPTY`, `TAPE_ERROR`, `UTF8_ERROR`, `NUMBER_OUT_OF_RANGE`. Build with `-DSIMDJSON_DISABLE_EXCEPTIONS=ON` to force error-code mode.
+Errors chain: `doc["a"]["b"]["c"].get(v)` reports one error for the whole path. Compact, but you lose
+which step failed — split the chain when you need precise diagnostics.
 
-## Reading Values
+**Recoverable:** `NO_SUCH_FIELD`, `INCORRECT_TYPE`, `NUMBER_OUT_OF_RANGE`. Handle and continue.
 
-| JSON | Call |
-|------|------|
-| string | `value.get_string()` → `std::string_view` (unescaped) |
-| integer | `value.get_int64()` / `get_uint64()` |
-| float | `value.get_double()` |
-| bool | `value.get_bool()` |
-| null | `value.is_null()` → `bool` |
-| array | `value.get_array()` → `ondemand::array` |
-| object | `value.get_object()` → `ondemand::object` |
-| unknown | `value.type()` → `json_type` (switch); `value.get_number()` → `ondemand::number` |
+**Fatal:** `TAPE_ERROR`, `INCOMPLETE_ARRAY_OR_OBJECT`. Test with `simdjson::is_fatal(error)`. After
+one, `doc.is_alive()` is false and **you must stop touching the document** — continuing is UB.
+
+With exceptions (the default), the same code throws `simdjson_error`; catch it and read `e.error()`.
+Build with `SIMDJSON_EXCEPTIONS=0` to disable entirely.
+
+There is no `has_key()`. Probe instead:
 
 ```cpp
-for (auto v : doc["items"].get_array()) { double x = v.get_double(); }
-
-for (auto field : doc["config"].get_object()) {
-  std::string_view key = field.unescaped_key();
-  ondemand::value  val = field.value();
-}
+ondemand::value v;
+if (!obj["optional"].get(v)) { /* present, and v holds it */ }
 ```
 
-Deep access: `doc.at_pointer("/users/0/name")` (JSON Pointer, RFC 6901) or `doc.at_path("$.users[0].name")` (JSONPath subset). Note `at_pointer` rewinds the document, invalidating earlier values.
+For an optional scalar with a fallback (5.3.0+):
+`double z = obj["z"].get_double().default_if_missing(0.0);` — only `NO_SUCH_FIELD` is replaced;
+other errors still propagate.
 
-Custom struct **deserialization** mirrors serialization: define `tag_invoke(deserialize_tag, val, T&)` in namespace `simdjson`, then `T t; doc.get(t);`. See [references/reading.md](references/reading.md).
+## Encoding: Canonical Pattern
 
-## Critical Rules (lifetime & ordering — most bugs live here)
-
-- **Forward-only, lazy.** Access fields in document order. Out-of-order access forces re-scans and can invalidate earlier iterators. Fully consume a nested array/object before advancing the parent.
-- **One live document per parser.** Documents are non-copyable. Reuse the parser *sequentially*, never concurrently.
-- **Keep the source buffer alive.** `document`, `array`, `object`, `value` are cursors into the padded input. Never return one that outlives its buffer or parser.
-- **`string_view` results are views** into the input or the parser's scratch buffer, invalidated by the next parse. Copy to `std::string` to retain.
-- **Padding is mandatory.** Use `padded_string` / `padded_string_view` / `padded_input`, or a buffer with `SIMDJSON_PADDING` spare bytes. A bare unpadded `const char*` is undefined behavior.
-- **One parser per thread.** Parsers are not thread-safe.
-- **Values are consumed once.** Re-reading requires `doc.rewind()` or a fresh `iterate`.
-
-## Round-tripping (read then write)
-
-- Extract a sub-document's raw text while iterating: `simdjson::to_json_string(value)` → `simdjson_result<std::string_view>` over the original bytes. Bind it to a `std::string_view` first, then copy if it must outlive the buffer.
-- DOM elements stream directly: `std::cout << element;`, `simdjson::minify(element)`, `simdjson::prettify(element)`.
-- Minify a raw buffer: `simdjson::minify(input, len, out_buf, out_len)`.
-- To *modify* JSON, parse into your own structs, mutate, then re-emit with `to_json`. simdjson has no mutable DOM.
-
-## Streaming many documents (NDJSON)
+Serialization is a separate, lower-level facility — you own the document structure.
 
 ```cpp
-padded_string ndjson = padded_string::load("lines.ndjson");
-for (auto doc : parser.iterate_many(ndjson)) {
-  std::string_view id = doc["id"].get_string();
-}
+simdjson::builder::string_builder sb;   // reuse; optional ctor arg reserves bytes
+sb.start_object();
+sb.append_key_value("make", car.make);  // escapes the string for you
+sb.append_comma();
+sb.append_key_value("year", car.year);
+sb.append_comma();
+sb.append_key_value("tire_pressure", car.tire_pressure);  // std::vector, C++20
+sb.end_object();
+
+std::string_view out;
+if (sb.view().get(out)) { /* error */ }
 ```
 
-Batch size defaults to ~1 MB and **must exceed the largest single document**. Check `stream.truncated_bytes()` after the loop. Comma-separated input: pass `simdjson::stream_format::comma_delimited`.
+`sb.view()` is the recommended accessor (the `std::string`/`std::string_view` casts can throw). The
+view borrows from `sb` — it dies with it. Call `sb.clear()` to reuse the buffer between documents.
 
-## Testing (always do this — do not stop at compilation)
+**You** are responsible for commas, colons, and matching `start_`/`end_` calls — the builder does not
+validate structure. Escaping is handled by `append_key_value` and
+`escape_and_append_with_quotes`; `append_raw` deliberately does not escape.
 
-Build the target, then exercise it:
+Shortcuts, in increasing order of magic:
 
-1. **Valid input** — parse a representative document and assert every extracted field.
-2. **Round-trip** — serialize a struct with `to_json`, parse it back, assert equality.
-3. **Malformed JSON** — feed truncated/garbage input; confirm the error path runs (exception caught or non-zero `error_code`), not a crash.
-4. **Missing key** — omit a field; confirm the `NO_SUCH_FIELD` / default branch is taken.
-5. **Wrong type** — put a string where a number is expected; confirm `INCORRECT_TYPE` is handled.
-6. **Lifetime** — anything escaping the parse scope must be a copied `std::string`, not a dangling `string_view`.
-7. **Non-ASCII** — include escapes and multi-byte UTF-8; on the write side call `validate_unicode()`.
+```cpp
+std::string j = simdjson::to_json(std_container);   // C++20: vector/map/scalars work as-is
+simdjson::to_json(obj, reused_string);              // reuse a std::string
+sb << my_struct;                                    // C++26 static reflection, automatic
+```
 
-In this repo, build via `make build` (or `cmake --build build -j`) and run the binary from `build/`.
+For custom types pre-C++26, write a `tag_invoke(serialize_tag, builder, const T&)` overload in
+`namespace simdjson`. Details and the C++26 annotation set (`rename`, `skip`, `flatten`,
+`rename_all`) are in [references/serialization.md](references/serialization.md).
 
-If the build fails with undefined references to `simdjson::*`, the target was not linked — add `simdjson::simdjson` to `target_link_libraries`. If runtime output is garbage or you get `UTF8_ERROR` on valid JSON, the input was not padded.
+simdjson does **not** escape invalid UTF-8 for you — call `sb.validate_unicode()` before `view()` if
+your strings could be malformed.
 
-## Additional Resources
+## Capability Boundaries
 
-- Reading API in depth — On-Demand, DOM, streams, JSON Pointer/Path, `tag_invoke` deserialization, reflection, implementation selection: [references/reading.md](references/reading.md)
-- Writing API in depth — full `string_builder` method table, `to_json`, `extract_from`, fractured/pretty JSON, custom serializers: [references/writing.md](references/writing.md)
-- Build integration — FetchContent, find_package, vcpkg/Conan, amalgamation, every `SIMDJSON_*` option, performance flags: [references/cmake.md](references/cmake.md)
-- Complete compilable example programs: [references/examples.md](references/examples.md)
+simdjson will not do these. Each needs your own code — recipes are in
+[references/limitations.md](references/limitations.md).
+
+| Gap | What to do instead |
+|-----|-------------------|
+| **Edit a parsed document in place** | No mutation API exists. Parse into your own structs, then re-serialize with the builder. |
+| **Re-read or random-access values** | On-Demand is forward-only and single-consumption. Store what you need, or use the DOM front-end, or `doc.rewind()` (re-parses). |
+| **JSON5 / JSONC**: comments, unquoted keys, single quotes | Strict RFC 8259. Strip/convert before parsing. Trailing commas only: `SIMDJSON_ALLOW_TRAILING_COMMAS=1` (On-Demand, 5.x; DOM stays strict). |
+| **`NaN` / `Infinity` literals** | Rejected by default; opt in with `SIMDJSON_ENABLE_NAN_INF=1` (non-standard JSON). |
+| **Integers beyond 64-bit, exact decimals** | `BIGINT_ERROR` / precision loss. Read the raw token via `raw_json_token()` and parse it yourself. |
+| **Reject duplicate keys** | simdjson reports all duplicates without complaint. Dedupe while iterating. |
+| **JSON Schema validation, JSON Patch/Merge Patch** | Not provided at all. Use another library or hand-roll. |
+| **Canonical / sorted-key output (JCS)** | Builder emits in call order. Sort keys yourself before appending. |
+| **Pretty-print a *parsed* document** | DOM: `simdjson::prettify(element)` or `simdjson::fractured_json(element, opts)`. On-Demand: `fractured_json_string(to_json_string(value).value(), opts)`. No reflection needed (verified 5.3.0). |
+| **Incremental parsing from a socket** | Needs the whole document in one padded buffer. Buffer it fully, or use `iterate_many` for streams of *complete* documents. |
+| **Documents over 4 GiB** | Hard single-document limit. Split, or stream with `iterate_many`. |
+| **UTF-16 / UTF-32** | UTF-8 only. Transcode with [simdutf](https://github.com/simdutf/simdutf). |
+| **Match escaped keys** | `obj["date"]` will not match `"date"`. Iterate and compare `field.unescaped_key()`. |
+
+Also mind the depth limit: parsing is iterative and costs no stack, but **your** recursive traversal
+does. A few KB of `[[[[[` can blow the stack. Cap it yourself:
+count depth in your own walker, or check `value.current_depth()`. `parser.allocate(cap, max_depth)`
+does **not** bound depth for On-Demand in release builds — only `dom::parser` (and On-Demand under
+`SIMDJSON_DEVELOPMENT_CHECKS`) returns `DEPTH_ERROR`. See
+[references/limitations.md](references/limitations.md#12-depth-your-recursion-not-simdjsons).
+
+## Thread Safety
+
+Single-threaded by design. Use **one parser per thread**; a `document` is an iterator and is not
+thread-safe. Only `iterate_many` / `parse_many` spin up internal threads. CPU detection is
+thread-safe. Threads outliving `main` can race teardown of simdjson's global dispatch state —
+consider `std::quick_exit` if that applies.
+
+## Verifying simdjson Code
+
+Do not report simdjson work as done without running it — lifetime bugs are silent in release builds
+and often produce plausible-looking wrong output.
+
+1. **Build and run in Debug first** so `SIMDJSON_DEVELOPMENT_CHECKS` is active. An
+   `OUT_OF_ORDER_ITERATION` error means rule 3 or 4 was violated; fix it rather than calling
+   `reset()` to paper over it.
+2. **Assert on parsed values**, not just on the absence of errors — a forward-only iterator misused
+   can yield values from the wrong field without erroring.
+3. **Test the failure paths** with genuinely malformed input (`{"n":3.14.1}`, a truncated document,
+   invalid UTF-8) and confirm the code neither crashes nor touches a document after a fatal error.
+4. **Check retained strings outlive their source.** If a `std::string_view` is stored past the
+   parse, that is a bug — it must be copied into a `std::string`.
+5. Run under ASan/UBSan where possible. Expect benign "read beyond buffer" reports from
+   `padded_input` and `std::string` inputs; silence them with `simdjson::pad()` rather than
+   suppressing the sanitizer.
+
+## References
+
+Load on demand:
+
+- **Build integration** — FetchContent/find_package/amalgamation, every CMake option, kernel
+  selection, link and ODR troubleshooting: [references/cmake.md](references/cmake.md)
+- **Full parsing API** — accessors, iteration, field lookup, number types, JSON Pointer, JSONPath, key
+  selectors, NDJSON via `iterate_many`, rewinding, raw JSON access, DOM front-end, custom type
+  deserialization: [references/parsing-api.md](references/parsing-api.md)
+- **Serialization** — `string_builder` full API, `to_json`, `tag_invoke`, C++26 reflection
+  annotations, fractured (pretty) JSON: [references/serialization.md](references/serialization.md)
+- **Limitations and custom implementations** — every gap above with working workaround code:
+  [references/limitations.md](references/limitations.md)
+- **Complete compilable examples** — file parsing, streaming, struct round-trip, tree walking,
+  error-free style: [references/examples.md](references/examples.md)

@@ -1,141 +1,134 @@
-# simdjson Build Integration (CMake and alternatives)
+# simdjson Build Integration
 
-simdjson is **not header-only**. Either link the CMake target or compile
-`simdjson.cpp` from the amalgamation into your build.
+simdjson is **not header-only**. Either link the CMake target or compile `simdjson.cpp` from the
+amalgamation into your build. Options and targets below were read from the v5.3.0 `CMakeLists.txt`.
 
-Latest release at time of writing: **v4.6.5 (2026-07-29)**. Pin a release tag; `master`
-is a development branch.
+## Contents
 
-## 1. FetchContent (recommended, matches this repo)
+1. [FetchContent](#1-fetchcontent)
+2. [find_package](#2-find_package)
+3. [Amalgamation](#3-amalgamation)
+4. [Exported targets](#4-exported-targets)
+5. [CMake options](#5-cmake-options)
+6. [Compiler and flags](#6-compiler-and-flags)
+7. [Runtime kernel selection](#7-runtime-kernel-selection)
+8. [Troubleshooting](#8-troubleshooting)
 
-Top-level `CMakeLists.txt`, alongside the existing `FetchContent_Declare` blocks:
+## 1. FetchContent
 
 ```cmake
+cmake_minimum_required(VERSION 3.14)
 include(FetchContent)
 
+set(SIMDJSON_BUILD_STATIC_LIB ON CACHE INTERNAL "")   # options go BEFORE MakeAvailable
 FetchContent_Declare(
   simdjson
-  GIT_REPOSITORY https://github.com/simdjson/simdjson
-  GIT_TAG v4.6.5
-  GIT_SHALLOW TRUE
+  GIT_REPOSITORY https://github.com/simdjson/simdjson.git
+  GIT_TAG        v5.3.0
+  GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(simdjson)
-```
 
-Per-target `CMakeLists.txt`:
-
-```cmake
-add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE simdjson::simdjson)
 ```
 
-Set options **before** `FetchContent_MakeAvailable`:
+If the project already declares simdjson in its top-level `CMakeLists.txt`, reuse that declaration
+rather than adding a second one.
 
-```cmake
-set(SIMDJSON_DEVELOPMENT_CHECKS OFF CACHE INTERNAL "")
-set(SIMDJSON_BUILD_STATIC_LIB   ON  CACHE INTERNAL "")
-FetchContent_MakeAvailable(simdjson)
-```
-
-## 2. find_package (system / package-manager install)
+## 2. find_package
 
 ```cmake
 find_package(simdjson CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE simdjson::simdjson)
 ```
 
-Install sources: vcpkg (`vcpkg install simdjson`), Conan (`simdjson/4.x`), Homebrew
-(`brew install simdjson`), MSYS2, and distro packages (Debian, Ubuntu, Fedora,
-RedHat, Rocky, Alpine).
+Sources: vcpkg (`vcpkg install simdjson`), Conan, Homebrew (`brew install simdjson`), and most Linux
+distributions. Distro packages often lag several major versions — check the version before relying
+on builder or 5.x APIs.
 
-## 3. Amalgamation (single header + single source)
+## 3. Amalgamation
 
-Download `simdjson.h` and `simdjson.cpp` from the release assets, drop them in the
-tree, and:
-
-```cpp
-#include "simdjson.h"
-```
-
-```bash
-c++ -std=c++20 -O3 myproject.cpp simdjson.cpp -o myproject
-```
+Copy `singleheader/simdjson.h` and `singleheader/simdjson.cpp` from the release into the tree:
 
 ```cmake
 add_executable(my_app main.cpp third_party/simdjson/simdjson.cpp)
 target_include_directories(my_app PRIVATE third_party/simdjson)
 ```
 
-Do **not** compile `simdjson.cpp` with `-march=native` — see §6.
+```bash
+c++ -std=c++20 -O3 -DNDEBUG main.cpp simdjson.cpp -o my_app
+```
 
 ## 4. Exported targets
 
 | Target | Meaning |
 |--------|---------|
-| `simdjson::simdjson` | Primary library (shared or static per `BUILD_SHARED_LIBS`) |
-| `simdjson::simdjson_static` | Static library, present when `SIMDJSON_BUILD_STATIC_LIB=ON` |
+| `simdjson::simdjson` | Primary library (alias of `simdjson`; shared or static per `BUILD_SHARED_LIBS`) |
+| `simdjson::simdjson_static` | Extra static library, present when `SIMDJSON_BUILD_STATIC_LIB=ON` |
 
-## 5. User-facing CMake options
+Prefer the namespaced name: a typo in it is a configure error, while a typo in a bare name is
+silently treated as a linker flag.
+
+## 5. CMake options
 
 | Option | Default | Purpose |
 |--------|---------|---------|
-| `SIMDJSON_BUILD_STATIC_LIB` | OFF | Build a static lib alongside the shared one |
 | `BUILD_SHARED_LIBS` | OFF | Build simdjson as a shared library |
-| `SIMDJSON_ENABLE_THREADS` | ON | Link thread support (needed by `parse_many`/`iterate_many` threading) |
-| `SIMDJSON_DEVELOPMENT_CHECKS` | OFF | Expensive asserts catching On-Demand misuse; use in debug only |
-| `SIMDJSON_DEVELOPER_MODE` | OFF | Enable simdjson's own tests/benchmarks/tools |
-| `SIMDJSON_STATIC_REFLECTION` | OFF | C++26 reflection support (experimental) |
-| `SIMDJSON_DISABLE_DEPRECATED_API` | OFF | Compile-fail on deprecated APIs |
-| `SIMDJSON_ENABLE_NAN_INF` | OFF | Accept `NaN` / `Infinity` in JSON (non-standard) |
+| `SIMDJSON_BUILD_STATIC_LIB` | OFF | Also build `simdjson_static` |
+| `SIMDJSON_EXCEPTIONS` | ON | OFF defines `SIMDJSON_EXCEPTIONS=0` publicly: error-code API only |
+| `SIMDJSON_DEVELOPMENT_CHECKS` | OFF | Force the expensive misuse checks on (they are already automatic in unoptimized builds without `NDEBUG`) |
+| `SIMDJSON_ENABLE_NAN_INF` | OFF | Accept `NaN` / `Infinity` literals (non-standard) |
+| `SIMDJSON_ALLOW_TRAILING_COMMAS` | OFF | Accept `[1,2,]` / `{"a":1,}` in On-Demand; DOM stays strict |
 | `SIMDJSON_MINUS_ZERO_AS_FLOAT` | OFF | Treat `-0` as a floating-point value |
-| `SIMDJSON_ENABLE_MEMORY_FILE_MAPPING_ON_WINDOWS` | OFF | `padded_memory_map` on Windows 10.1803+ |
-| `SIMDJSON_SINGLEHEADER` | ON | Generate the amalgamated header |
-| `SIMDJSON_INSTALL` | ON at top level | Emit the install target |
-| `SIMDJSON_AVX512_ALLOWED` | ON | Set OFF to avoid AVX-512 kernels (downclocking concerns) |
+| `SIMDJSON_STATIC_REFLECTION_MODE` | AUTO | C++26 reflection: `AUTO` (use if the compiler supports it), `ON` (adds `-std=c++26 -freflection`), `OFF`. Replaces the deprecated boolean `SIMDJSON_STATIC_REFLECTION`. |
+| `SIMDJSON_ENABLE_THREADS` | ON | Thread support for `iterate_many`/`parse_many` background parsing |
+| `SIMDJSON_DISABLE_DEPRECATED_API` | OFF | Make deprecated APIs a compile error |
+| `SIMDJSON_ENABLE_MEMORY_FILE_MAPPING_ON_WINDOWS` | OFF | `padded_memory_map` on Windows |
+| `SIMDJSON_DEVELOPER_MODE` | OFF | simdjson's own tests/benchmarks; leave OFF as a subproject |
+| `SIMDJSON_AVX512_ALLOWED` | ON | Developer-mode option; as a consumer define the macro `SIMDJSON_AVX512_ALLOWED=0` to skip AVX-512 kernels |
 
-Exception control is a preprocessor switch, not just CMake:
-`-DSIMDJSON_DISABLE_EXCEPTIONS=ON` (or define the macro before including the header)
-makes every API error-code only.
+Most of these are also plain macros: defining e.g. `SIMDJSON_ALLOW_TRAILING_COMMAS 1` before
+`#include "simdjson.h"` works with the amalgamation. Define them identically in every TU.
 
 ## 6. Compiler and flags
 
-- **Language standard**: C++11 minimum. C++17 for `padded_input` and structured
-  bindings, **C++20 for the builder's template keys, automatic containers, and
-  `tag_invoke`**, C++26 for reflection. This repo is C++20 — that is the right target.
-- **Compilers**: LLVM Clang 6+, GCC 7.4+, Xcode 11+, Visual Studio 2017+. On Windows
-  prefer clang-cl over MSVC for speed.
-- **Release builds**: define `NDEBUG` and use `-O3` (`/O2 /Ob2` on MSVC). `NDEBUG` is
-  separate from the optimizer flag and matters on its own.
-- **Never `-march=native`.** simdjson dispatches to the best SIMD kernel at runtime;
-  `-march=native` both defeats that and makes binaries non-portable.
+- **Language standard**: C++11 minimum. C++17 for `padded_input` and structured bindings; C++20
+  (concepts) for the builder, `tag_invoke` and template keys; C++26 for reflection.
+- **Release**: define `NDEBUG` and optimize (`-O2`/`-O3`, `/O2` on MSVC). Without `NDEBUG` in an
+  unoptimized build, development checks switch on automatically.
+- **Never `-march=native`** on code shipped to other machines. simdjson dispatches to the best SIMD
+  kernel at runtime; `-march=native` defeats that and can crash older CPUs.
+- **Identical flags across TUs.** On-Demand types are header-inlined into every TU. TUs compiled with
+  different `-O`, `-std`, or `NDEBUG` emit different inline copies and the linker keeps one
+  arbitrarily — an ODR violation. See troubleshooting.
 
-## 7. Verifying the integration
-
-```bash
-cmake -S . -B build && cmake --build build -j
-```
-
-Then run a program that prints the active kernel — this proves both link and dispatch:
+## 7. Runtime kernel selection
 
 ```cpp
 #include <iostream>
 #include "simdjson.h"
 int main() {
-  std::cout << "simdjson " << SIMDJSON_VERSION
-            << " kernel: " << simdjson::get_active_implementation()->name() << "\n";
+  std::cout << "simdjson " << SIMDJSON_VERSION << " kernel: "
+            << simdjson::get_active_implementation()->name() << "\n";   // e.g. haswell, arm64
 }
+```
+
+Running this proves the build links and dispatches. To force a kernel (benchmarking, reproducing a
+CPU-specific bug):
+
+```cpp
+simdjson::get_active_implementation() = simdjson::get_available_implementations()["fallback"];
 ```
 
 ## 8. Troubleshooting
 
 | Symptom | Cause and fix |
 |---------|---------------|
-| `undefined reference to simdjson::...` | Target not linked. Add `simdjson::simdjson` to `target_link_libraries`, or add `simdjson.cpp` to the sources. |
-| `simdjson.h: No such file or directory` | `FetchContent_MakeAvailable` missing, or include dirs not propagated — link the target rather than adding paths by hand. |
-| `simdjson::builder` / `to_json` not found | Pinned tag predates v4. Bump `GIT_TAG`. |
-| `append_key_value<"k">` fails to compile | Needs C++20. Check `CMAKE_CXX_STANDARD`. |
-| `SIMDJSON_STATIC_REFLECTION` errors | Compiler lacks C++26 reflection; use `tag_invoke` instead. |
-| Illegal instruction at runtime | Built with `-march=native` on a different machine. Remove it. |
-| Field lookups return defaults / wrong values, and the behaviour changes with link order | **Mixed compile flags across translation units.** `ondemand::object`/`value` are header-inlined into every TU that includes `simdjson.h`; TUs built with different flags (`-O2` vs `-O3`, `-std=c++20` vs `-std=gnu++20`, `NDEBUG` on/off) emit different COMDAT copies, and the linker picks one arbitrarily — an ODR violation that silently corrupts on-demand cursors passed across TU boundaries. Build every TU that touches simdjson with identical flags (i.e. let one CMake config own them all). This bites hardest in ad-hoc `g++` commands linking a CMake-built archive. |
-| FetchContent re-clones every configure | Add `GIT_SHALLOW TRUE` and pin an immutable tag. |
-| simdjson's own tests get built | Ensure `SIMDJSON_DEVELOPER_MODE` is OFF (the default for subprojects). |
+| `undefined reference to simdjson::...` | Not linked. Add `simdjson::simdjson` to `target_link_libraries`, or add `simdjson.cpp` to the sources. |
+| `simdjson.h: No such file or directory` | `FetchContent_MakeAvailable` missing, or include paths added by hand — link the target instead. |
+| `simdjson::builder` / `to_json` not found | Pinned tag predates the builder (v4). Bump `GIT_TAG`. |
+| `to_json_string(obj)`, `extract_from`, `sb << obj` do not compile | Reflection-only. Use `tag_invoke` + `to_json(obj, out)`; see [serialization.md](serialization.md). |
+| `Illegal instruction` at runtime | Built with `-march=native` on a different machine. |
+| Field lookups return wrong values, and the behaviour changes with link order or build type | **Mixed compile flags across TUs** (ODR violation, §6). Build every TU that includes `simdjson.h` with one CMake configuration. Bites hardest when an ad-hoc `g++` command links a CMake-built archive. |
+| Garbage values or `UTF8_ERROR` on valid JSON | Input not padded. Use `padded_string` / `padded_input`. |
+| FetchContent re-clones every configure | Use `GIT_SHALLOW TRUE` and an immutable tag. |

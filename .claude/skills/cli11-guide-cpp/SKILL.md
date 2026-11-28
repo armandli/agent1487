@@ -1,151 +1,268 @@
 ---
 name: cli11-guide-cpp
-description: Expert reference guide for the CLI11 C++ command-line argument parsing library (repo https://github.com/CLIUtils/CLI11). Auto-activates whenever writing or modifying a command-line argument parser in C++ — parsing argc/argv, adding options, flags, positional arguments, subcommands, validators, or config-file support. Use when creating a new C++ executable's main() that takes arguments, adding a CLI to an existing C++ tool, wiring CLI11 into CMake (FetchContent / find_package / single-header), or debugging CLI11 parse errors, required/default/validator behavior, or subcommand dispatch. Do NOT use for Python argparse/click, other C++ arg libraries (getopt, Boost.Program_options, gflags, p-ranav/argparse, Lyra), or general config-file parsing unrelated to CLI11.
+description: Expert reference guide for the CLI11 C++ command-line parser. Auto-activates when writing or reviewing C++ code that parses command-line arguments, flags, options, positionals, subcommands, or argv; when CLI::App, CLI11_PARSE, add_option, add_flag, add_subcommand, or CLI11.hpp appear in code; or when the user asks how to parse argv in C++, add a --flag or subcommand, validate option values, read options from environment variables or a TOML/INI config file, customize help output, or bind options to vectors, enums and custom types. Covers correct usage patterns, the lifetime and ordering rules that cause most CLI11 bugs, CMake setup, error handling and exit codes, and features CLI11 does not provide (shell autocompletion, option abbreviation) that need custom code. Do NOT use for argument parsing in other languages, for getopt/Boost.Program_options/argparse code with no CLI11 angle, or for general C++ string parsing unrelated to argv.
 ---
 
-# CLI11 C++ Command-Line Parsing Guide
+# CLI11 C++ Guide
 
-CLI11 is a header-only C++11 library for parsing command-line arguments. It supports options, flags, positional arguments, subcommands, validators, config files (INI/TOML), and environment variables, with clean error messages and auto-generated `--help`.
+CLI11 is a header-only command-line parser. C++11 minimum; `std::optional` support needs C++17.
 
-Upstream: https://github.com/CLIUtils/CLI11 · Single include: `<CLI/CLI.hpp>`
+Current release: **2.7.2**. Always pin a release tag, never `main`.
 
-## When writing a new parser, do this
+Include exactly one header: `#include <CLI/CLI.hpp>`. Everything else under `CLI/` is private.
 
-1. Ensure CLI11 is available to the build (see **CMake Setup**). In this repo it is already fetched — link `CLI11::CLI11` and `#include <CLI/CLI.hpp>`.
-2. Create one `CLI::App` with a description string.
-3. Declare a plain C++ variable for each argument, then bind it with `add_option` / `add_flag`.
-4. Apply modifiers (`->required()`, `->capture_default_str()`, `->check(...)`) by chaining.
-5. Parse with the `CLI11_PARSE(app, argc, argv)` macro.
-6. Build and run with `--help` and a real invocation to verify (see **Testing**).
+## Is CLI11 the Right Choice?
+
+- **Any non-trivial CLI** (subcommands, validation, config files, env fallback) → CLI11 is an
+  excellent fit and has no dependencies.
+- **Two or three flags, no validation** → hand-rolled `argv` loop is fine; CLI11 adds a ~10 s
+  per-translation-unit compile cost header-only (measured). If you add it anyway, see
+  [Compile Time](#compile-time).
+- **Project already uses Boost.Program_options / gflags / getopt** → a port is mechanical but real.
+  Mention the cost before migrating.
+- **Need shell autocompletion or Python-argparse-style option abbreviation** → CLI11 deliberately
+  does not do these. See [references/pitfalls.md](references/pitfalls.md).
 
 ## CMake Setup
 
-**Preferred in this repo: FetchContent** (top-level `CMakeLists.txt` already contains this — reuse it, do not duplicate):
-
 ```cmake
+cmake_minimum_required(VERSION 3.14)
 include(FetchContent)
-FetchContent_Declare(
-  cli11
-  GIT_REPOSITORY https://github.com/CLIUtils/CLI11
-  GIT_TAG v2.6.2          # pin a release tag
+FetchContent_Declare(cli11
+  GIT_REPOSITORY https://github.com/CLIUtils/CLI11.git
+  GIT_TAG        v2.7.2
+  GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(cli11)
-```
 
-Then in the executable's `CMakeLists.txt`:
-
-```cmake
+add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE CLI11::CLI11)
 ```
 
-Alternatives (only if not using FetchContent):
-- **find_package**: `find_package(CLI11 CONFIG REQUIRED)` then link `CLI11::CLI11` (needs CLI11 installed system-wide).
-- **Single header**: download `CLI11.hpp` from the release page into the project and `#include` it directly — no CMake target needed.
+The target is `CLI11::CLI11` (an `ALIAS`, so it works via `add_subdirectory` too). FetchContent
+needs CMake 3.14+. Alternatives: `find_package(CLI11 CONFIG REQUIRED)` for vcpkg/Conan/system
+installs, or drop the single-file `CLI11.hpp` from the release page into the tree.
 
-## Minimal Skeleton (matches this repo's conventions)
+CLI11 requests `cxx_std_11` as an INTERFACE compile feature — it will not downgrade a project
+already on a newer standard.
+
+### Compile Time
+
+Header-only CLI11 costs roughly **10 s per translation unit** (measured, `-O1`). If more than one
+TU includes it, build it precompiled instead:
+
+```cmake
+set(CLI11_PRECOMPILED ON)   # before FetchContent_MakeAvailable
+```
+
+and compile consumers with `-DCLI11_COMPILE`. Same measurement dropped to **2 s per TU**.
+`CLI11_PRECOMPILED` is mutually exclusive with `CLI11_SINGLE_FILE`.
+
+## Anatomy of a CLI11 Program
 
 ```cpp
-#include <string>
 #include <CLI/CLI.hpp>
+#include <iostream>
+#include <string>
 
-int main(int argc, char** argv) {
-  CLI::App app{"myapp - one-line description of the tool"};
+int main(int argc, char **argv) {
+    CLI::App app{"Resize an image", "resize"};   // {description, program_name}
+    app.require_subcommand(0, 1);                 // optional; see references
 
-  std::string model = "ornith:35b";   // default lives in the variable
-  std::string out_file;
+    std::string input;
+    std::string output = "out.png";               // set defaults BEFORE capture_default_str()
+    int width = 0;
 
-  // "name,-m,--model" => positional name PLUS short/long flags, all one option.
-  app.add_option("model,-m,--model", model, "Model to use")
-      ->capture_default_str();         // shows the default in --help
-  app.add_option("out_file,-o,--out", out_file, "Where to write output");
+    app.add_option("input", input, "Source image")->required()->check(CLI::ExistingFile);
+    app.add_option("-o,--output", output, "Destination")->capture_default_str();
+    app.add_option("-w,--width", width, "Target width")->check(CLI::PositiveNumber);
 
-  CLI11_PARSE(app, argc, argv);        // handles --help and errors, exits on failure
+    CLI11_PARSE(app, argc, argv);                 // never call parse() bare in main
 
-  // ... use `model` and `out_file` ...
-  return 0;
+    std::cout << input << " -> " << output << " @" << width << "\n";
+    return 0;
 }
 ```
 
-Key idea: **CLI11 binds directly to your variables.** After `CLI11_PARSE` returns, the variables hold the parsed values (or their defaults). No map lookups.
+Four moving parts, in this order every time:
 
-## Core API Cheat Sheet
+1. Construct `CLI::App`.
+2. Declare the destination variables **in a scope that outlives `parse()`**.
+3. Register options/flags/subcommands, chaining modifiers.
+4. `CLI11_PARSE(app, argc, argv)`, then read the variables.
 
-| Goal | Call |
-|------|------|
-| Option with value | `app.add_option("-f,--file", var, "help")` |
-| Positional argument | `app.add_option("filename", var, "help")` (no leading dash) |
-| Positional + flags in one | `app.add_option("name,-n,--name", var, "help")` |
-| Boolean flag | `app.add_flag("-v,--verbose", bool_var, "help")` |
-| Counting flag (`-vvv`) | `app.add_flag("-v,--verbose", int_var, "help")` |
-| Flag with negation | `app.add_flag("--color,!--no-color", bool_var, "help")` |
-| Collect multiple values | `add_option` bound to a `std::vector<T>` |
-| Make required | `->required()` |
-| Show default in help | `->capture_default_str()` |
-| Restrict to a set | `->check(CLI::IsMember({"a","b","c"}))` |
-| File must exist | `->check(CLI::ExistingFile)` |
-| Numeric range | `->check(CLI::Range(0, 100))` |
-| Read from env var | `->envname("MYAPP_TOKEN")` |
-| Add a version flag | `app.set_version_flag("--version", "1.2.3")` |
-| Subcommand | `auto* sub = app.add_subcommand("run", "desc")` |
-| Require one subcommand | `app.require_subcommand(1)` |
+`CLI11_PARSE` expands to `try { app.parse(...); } catch(const CLI::ParseError &e) { return app.exit(e); }`
+— it is the only correct way to handle `--help`, which is *thrown* as `CLI::CallForHelp`.
 
-Modifiers chain and return `CLI::Option*`, so `->required()->check(...)->envname(...)` all compose.
+## The Five Cardinal Rules
 
-## Subcommands (git-style CLIs)
+Most CLI11 bugs are lifetime or ordering mistakes, not syntax errors.
+
+### 1. Bound variables must outlive `parse()`
+
+`add_option(name, var, desc)` stores a lambda **capturing `var` by reference**. If `var` dies before
+`parse()` runs, the write is use-after-scope. Verified with ASan: `stack-use-after-scope`,
+`WRITE of size 4`, frame inside the `add_option` lambda. There is no diagnostic without a sanitizer.
 
 ```cpp
-CLI::App app{"tool"};
-app.require_subcommand(1);            // exactly one subcommand must be given
+// WRONG — `n` is dead by the time parse() writes to it
+void setup(CLI::App &app) { int n = 0; app.add_option("-n", n); }
 
-auto* add = app.add_subcommand("add", "Add an item");
-std::string name;
-add->add_option("name", name, "Item name")->required();
-
-auto* list = app.add_subcommand("list", "List items");
-bool verbose = false;
-list->add_flag("-v,--verbose", verbose);
-
-CLI11_PARSE(app, argc, argv);
-
-if (*add)  { /* add->parsed() is true; use `name` */ }
-if (*list) { /* use `verbose` */ }
+// RIGHT — options are a view onto storage you own
+struct Config { int n = 0; };
+void setup(CLI::App &app, Config &cfg) { app.add_option("-n", cfg.n); }
 ```
 
-Prefer subcommand **callbacks** for larger tools: `add->callback([&]{ do_add(name); });` — CLI11 invokes it after a successful parse.
+Make the config struct a member or a `main`-scope local. Never a function-local in a setup helper.
 
-## Parse: macro vs. manual
+### 2. Absent options leave the variable untouched
 
-`CLI11_PARSE(app, argc, argv)` is the easy path: it prints help/errors and calls `return app.exit(e)` on failure. Use manual parsing when you need to run cleanup or keep control of the exit code:
+For `add_option`, CLI11 does not zero or reset anything. "Default value" means "the value you
+initialized the variable with". Verified: an unparsed `int n = 42` reads `42` after `parse()`.
+
+**Exception — integer flags.** `add_flag` bound to an integer (any integral type wider than one byte)
+is a *counting* flag: CLI11 gives it `default_str("0")->force_callback()`, so when the flag is absent
+the variable is **overwritten with `0`**. Verified on 2.6.2 and 2.7.2: `int fi = 5; add_flag("--fi", fi)`
+reads `0` after parsing an empty command line. `bool` flags and vector flags keep their initial value.
+If an integer flag needs a non-zero baseline, keep the baseline in a separate variable and add the count.
+
+Corollary: `capture_default_str()` **snapshots the variable at the moment you call it**, purely for
+help text. Set the default first, register second:
+
+```cpp
+int n = 77;
+app.add_option("-n", n)->capture_default_str();  // help shows [77]
+// Calling capture_default_str() before `n = 77` would show [0]. Verified both ways.
+```
+
+Use `->default_val(x)` instead when you want CLI11 to actually *assign* the default.
+
+### 3. `app.parse(std::vector<std::string>&)` expects the vector REVERSED
+
+This overload is documented in the header as "Expects a reversed vector" and mutates it. Passing
+args in natural order silently misparses — `{"-v","1","2","3"}` threw
+`ArgumentMismatch: -v: 1 required INT missing`.
+
+For tests and synthetic input, use the string overload, which tokenizes normally:
+
+```cpp
+app.parse(std::string("-v 1 2 3"));   // safe, no reversal
+```
+
+Reserve `parse(argc, argv)` for real `main`.
+
+### 4. `app["--opt"]` is read-only; use `get_option` to modify
+
+`operator[]` has only `const` overloads returning `const Option *`. `app["-e"]->required()` fails to
+compile with *"passing 'const CLI::Option' as 'this' argument discards qualifiers"*. Use
+`app.get_option("-e")->required()`. `get_option` is `[[nodiscard]]`, so don't discard the result.
+
+`get_option` throws `CLI::OptionNotFound` on an unknown name; `get_option_no_throw` returns `nullptr`.
+
+### 5. Repeated options *replace* vectors by default, and scalars *throw*
+
+A `std::vector<int>` bound option pre-filled with `{9,9}` reads `{1,2,3}` after `--v 1 --v 2 --v 3`
+— replaced, not appended. A scalar given twice throws `ArgumentMismatch` unless you pick a policy:
+`->take_last()`, `->take_first()`, `->take_all()`, `->join()`. See
+[references/api-reference.md](references/api-reference.md#multi-option-policy).
+
+## Error Handling and Exit Codes
+
+Everything CLI11 reports is an exception derived from `CLI::Error`. `app.exit(e)` prints the message
+to `stderr` (or help to `stdout`) and returns the process exit code.
+
+| Exception | Exit code (measured) | Cause |
+|-----------|---------------------|-------|
+| `CallForHelp` / `CallForVersion` | `0` | `--help`, `--version`. **Success, not failure.** |
+| `OptionAlreadyAdded` | `102` | Duplicate name — thrown at *registration*, not parse |
+| `ConversionError` | `104` | Value not convertible to the bound type |
+| `ValidationError` | `105` | A `check()` rejected the value |
+| `RequiredError` | `106` | Missing `required()` option, or `require_option` unsatisfied |
+| `ExtrasError` | `109` | Unrecognized arguments remain |
+| `ConfigError` | `110` | Config file could not be parsed / unknown key under `error` mode |
+| `ArgumentMismatch` | `114` | Wrong number of values, incl. a scalar option given twice |
+
+`CLI::ParseError` is the base for all of the above. `CLI::ConstructionError` (including
+`OptionAlreadyAdded`) is **not** a `ParseError`, so `CLI11_PARSE` will not catch it — that is
+intentional, since it signals a bug in your own setup code.
+
+`app.failure_message(CLI::FailureMessage::help)` prints the full help on any parse failure instead
+of the one-line error.
+
+To inspect without exiting, catch explicitly:
 
 ```cpp
 try {
-  app.parse(argc, argv);
-} catch (const CLI::ParseError& e) {
-  return app.exit(e);   // prints message + returns proper exit code
+    app.parse(argc, argv);
+} catch (const CLI::ParseError &e) {
+    return app.exit(e);                 // normal path
 }
 ```
 
-## Common Gotchas
+An `App` can be parsed more than once. `app.clear()` resets the recorded counts; without it the
+bound variables still update correctly but stale state (e.g. `count()`) carries no reset point.
+Measured: parse `-n 1` then `-n 2` without `clear()` succeeds and `n == 2`; `clear()` drops
+`count("-n")` back to 0.
 
-- **`--help` and version exit via an exception.** With manual `parse`, `CLI::CallForHelp` / `CLI::CallForVersion` are thrown and handled by `app.exit()`. Don't treat them as errors — `app.exit()` returns 0 for them.
-- **Defaults belong in the variable**, not a separate call. Add `->capture_default_str()` so the default appears in `--help`; otherwise CLI11 doesn't know to print it.
-- **Unrecognized args are an error** by default. Call `app.allow_extras()` to collect leftovers instead of failing.
-- **Options are single-value by default.** To accept multiple, bind a `std::vector<T>`, or set `->expected(min, max)`.
-- **Positional-name-plus-flags** (`"model,-m,--model"`) makes the value settable positionally *or* by flag — that is the pattern used in this repo's `chat_tui`.
-- **`->required()` on a positional** makes omitting it an error with a clear message; don't hand-roll the check.
+## Core API at a Glance
 
-## Testing (always do this after adding a parser)
+```cpp
+app.add_option("-n,--num", var, "desc");       // one value, any convertible type
+app.add_option("pos", var, "desc");            // no dash => positional
+app.add_option("file,-f,--file", var, "desc"); // positional OR -f/--file, one option
+app.add_flag("-v,--verbose", count_or_bool);   // -vvv yields 3 on an int
+app.add_flag("--tri,!--no-tri", flag);         // `!` prefix sets false
+app.add_flag("--fast{3}", level);              // --fast => 3, --fast=7 => 7
+app.add_option_function<int>("-c", callback);  // callback(const int&)
+app.add_flag_function("--loud", callback);     // callback(std::int64_t)
+auto *sub = app.add_subcommand("add", "desc");
+auto *grp = app.add_option_group("mode", "desc");
+```
 
-Build the target, then exercise the parser end-to-end — do not stop at compilation:
+Common modifiers (all chainable, all return `Option *`):
 
-1. `--help`: run `./my_app --help` and confirm every option/positional/subcommand and its default is listed.
-2. **Happy path**: run with a realistic full invocation and confirm the variables took the expected values (add a temporary print or a debugger check if needed).
-3. **Error path**: pass a bad value (missing required arg, out-of-range number, unknown flag) and confirm CLI11 prints a clear message and the process exits non-zero (`echo $?`).
-4. If subcommands exist, run at least two different subcommands and the no-subcommand case.
+`->required()` `->expected(n)` `->check(v)` `->transform(v)` `->envname("VAR")`
+`->default_val(x)` `->capture_default_str()` `->needs(other)` `->excludes(other)`
+`->each(fn)` `->group("Name")` `->group("")` (hide) `->option_text("N (count)")`
+`->take_last()` `->delimiter(',')` `->allow_extra_args()`
 
-In this repo, build via `make build` (or `cmake --build build -j`) and run the produced binary from `build/`.
+Built-in validators: `CLI::ExistingFile`, `ExistingDirectory`, `ExistingPath`, `NonexistentPath`,
+`CLI::Range(lo,hi)`, `CLI::PositiveNumber`, `CLI::NonNegativeNumber`, `CLI::IsMember({...})`,
+`CLI::Transformer`, `CLI::CheckedTransformer`. Combine with `&`, `|`, `!`.
+
+`check()` validates without mutating; `transform()` rewrites the value. With
+`IsMember({"low","high"}, CLI::ignore_case)`, `check` leaves input `HIGH` as-is while `transform`
+normalizes it to `high`. Verified both. If downstream code compares the string, you want `transform`.
+
+`IsMember`, `Transformer` and `CheckedTransformer` live in `ExtraValidators.hpp` — on by default but
+removed by `-DCLI11_DISABLE_EXTRA_VALIDATORS=1`. A second tier (`ReadPermissions`, `NonEmptyFile`,
+...) is **off** by default and needs `-DCLI11_ENABLE_EXTRA_VALIDATORS=1`. If a validator name does
+not resolve, check which tier it is in before assuming it was removed from the library.
+
+## Verify Before You Ship
+
+CLI11's behaviour around arity, policies and config files is easy to get subtly wrong. For anything
+beyond a flag or a scalar option, compile and actually run it:
+
+```bash
+g++ -std=c++17 -Wall -Wextra -I<cli11>/include main.cpp -o app
+./app --help          # confirm arity/type strings in the help are what you intended
+./app <bad input>     # confirm the error message and exit code
+echo $?
+```
+
+Also run each subcommand at least once, plus the no-subcommand case, if the CLI has subcommands.
+
+Check the generated help text specifically — it prints each option's real expected arity
+(`INT`, `INT ...`, `INT x 2`), which is the fastest way to catch an `expected()`/`type_size()` mistake.
 
 ## Additional Resources
 
-- Full option/validator/config/formatter API: [references/api-reference.md](references/api-reference.md)
-- Complete compilable example programs: [references/examples.md](references/examples.md)
+- Full API surface — every `add_*` overload, every modifier, supported types, validators, help
+  formatting: [references/api-reference.md](references/api-reference.md)
+- Subcommands, callbacks and ordering, config files, environment variables:
+  [references/subcommands-and-config.md](references/subcommands-and-config.md)
+- Complete compile-verified programs with measured output:
+  [references/examples.md](references/examples.md)
+- Footguns, documentation discrepancies, and what CLI11 cannot do:
+  [references/pitfalls.md](references/pitfalls.md)

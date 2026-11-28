@@ -109,7 +109,6 @@ SessionStoreResult SessionStore::store(const AgentResult& result_tree,
   // both hurt more than they help.
   format_options.enable_table_format = false;
   format_options.enable_compact_multiline = false;
-  format_options.max_inline_length = 0;
   format_options.max_inline_complexity = 0;
   const std::string text =
       simdjson::fractured_json_string(body.str(), format_options);
